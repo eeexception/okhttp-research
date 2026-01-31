@@ -22,10 +22,11 @@ the existing read-side guard in `CacheStrategy` made the root cause and fix unam
 
 ## Summary
 
-**Bug:** `Cache.put()` allows an HTTPS `Response` with a `null` handshake to reach
+**Bug:** Two write-side paths allow an HTTPS `Response` with a `null` handshake to reach
 `Entry.writeTo`, which unconditionally dereferences `handshake!!` for any HTTPS URL.
 
-**Fix:** Added an early-return guard in `Cache.put()`:
+**Fix 1 — `Cache.put()`:** Early-return guard prevents an HTTPS response without a handshake
+from being written at all:
 
 ```kotlin
 if (response.request.url.isHttps && response.handshake == null) {
@@ -33,10 +34,15 @@ if (response.request.url.isHttps && response.handshake == null) {
 }
 ```
 
-This mirrors the policy already applied on the *read* side by
-`CacheStrategy.Factory.computeCandidate()` (CacheStrategy.kt:150–152), which discards cached
-HTTPS entries that lack a handshake.  Skipping the write entirely is both the simplest and the
-most consistent fix.
+**Fix 2 — `CacheInterceptor` (304 revalidation path):** When a 304 Not Modified arrives for an
+HTTPS URL without a TLS handshake, `CacheInterceptor` evicts the cached entry via
+`cache.remove()` instead of calling `cache.update()`.  The guard must live here — not in
+`Cache.update()` — because only `CacheInterceptor` has access to the raw `networkResponse` whose
+handshake reflects whether TLS actually completed.  The merged response passed to `update()`
+inherits the *cached* handshake and would never be null.
+
+Both fixes mirror the policy on the *read* side: `CacheStrategy.Factory.computeCandidate()`
+(CacheStrategy.kt:150–152) already discards cached HTTPS entries that lack a handshake.
 
 ---
 
@@ -75,14 +81,19 @@ most consistent fix.
 | `httpsDefaultPortNullHandshakeDoesNotCrash` | Confirms the bug is not port-specific — default port 443 is equally affected |
 | `httpsExplicitPortNullHandshakeDoesNotCrash` | Another HTTPS URL form; trigger is the null handshake, not the port |
 | `httpNullHandshakeIsCached` | Sanity / negative test: plain HTTP with null handshake is normal and must still be cached |
+| `https304WithoutHandshakeEvictsCachedEntry` | 304 revalidation path: a 304 arriving without TLS must evict the cached entry, not update it |
 
 ### Test design notes
-* Tests call `Cache.put()` directly with a synthetically-constructed `Response` — no network or
-  `MockWebServer` needed.  This isolates the bug precisely.
+* The first four tests call `Cache.put()` directly with a synthetically-constructed `Response` —
+  no network or `MockWebServer` needed.  This isolates the `put()` bug precisely.
 * The helper `cacheableResponse()` sets `networkResponse` on the response because
   `Cache.Entry`'s constructor calls `response.varyHeaders()`, which dereferences
   `networkResponse!!`.  In production this is always set by `CacheInterceptor` before `put`.
-* Before the fix, the three HTTPS tests threw `NullPointerException` at `Cache.kt:633`.
+* `https304WithoutHandshakeEvictsCachedEntry` is an integration test: it uses an HTTPS
+  `MockWebServer` to cache a real response, then a network interceptor strips the handshake from
+  the 304 to simulate a revalidation that arrived without TLS.  This is necessary because only
+  `CacheInterceptor` has access to the raw network response's handshake.
+* Before the fix, the three HTTPS `put()` tests threw `NullPointerException` at `Cache.kt:633`.
 
 ---
 
@@ -182,6 +193,32 @@ Inside `Cache.put()`, after the existing early-return checks and before `Entry` 
    handshake.  Using the same condition on the write side makes the policy symmetric and
    self-documenting.
 
+### 4b. CacheInterceptor — 304 revalidation path
+
+`Cache.update()` is called from `CacheInterceptor` when a conditional request receives a
+304 Not Modified.  The `network` parameter it receives is a *merged* response built from
+`cacheResponse.newBuilder()`, so its `handshake` is the one from the original cached entry —
+never null.  This means a guard inside `Cache.update()` cannot detect that the 304 itself
+arrived without TLS.
+
+The check therefore belongs in `CacheInterceptor`, which has direct access to `networkResponse`:
+
+```kotlin
+if (networkRequest.url.isHttps && networkResponse.handshake == null) {
+  try {
+    cache.remove(networkRequest)
+  } catch (_: IOException) {
+    // The cache cannot be written.
+  }
+} else {
+  cache.update(cacheResponse, response)
+}
+```
+
+When the guard fires, the cached entry is evicted via `cache.remove()` rather than silently
+left in place.  A 304 that arrived without TLS cannot be trusted to revalidate the cached
+response, so keeping it would risk serving data that was never securely confirmed.
+
 ---
 
 ## Step 5: Verification
@@ -189,7 +226,7 @@ Inside `Cache.put()`, after the existing early-return checks and before `Entry` 
 ### Regression tests
 ```
 ./gradlew :okhttp:jvmTest --tests "okhttp3.CacheHttpsNullHandshakeTest" --rerun
-BUILD SUCCESSFUL — all 4 tests pass
+BUILD SUCCESSFUL — all 5 tests pass
 ```
 
 ### Full test suite
@@ -205,7 +242,8 @@ BUILD SUCCESSFUL — all tests pass, no regressions
 | File | Change |
 |------|--------|
 | `okhttp/src/commonJvmAndroid/kotlin/okhttp3/Cache.kt` | Added HTTPS-without-handshake guard in `put()` |
-| `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsNullHandshakeTest.kt` | New test class — 4 regression tests |
+| `okhttp/src/commonJvmAndroid/kotlin/okhttp3/internal/cache/CacheInterceptor.kt` | Evict cached entry when 304 arrives without TLS handshake |
+| `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsNullHandshakeTest.kt` | New test class — 5 regression tests |
 | `CHANGES_REPORT.md` | This file |
 
 ---
