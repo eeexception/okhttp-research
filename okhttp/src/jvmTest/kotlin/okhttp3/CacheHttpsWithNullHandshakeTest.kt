@@ -20,6 +20,7 @@ import assertk.assertions.isEqualTo
 import assertk.assertions.isNotNull
 import assertk.assertions.isNull
 import javax.net.ssl.HostnameVerifier
+import kotlin.test.assertFailsWith
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.junit5.StartStop
@@ -76,43 +77,32 @@ class CacheHttpsWithNullHandshakeTest {
   }
 
   /**
-   * Reproduces the bug: HTTP request with HTTPS cacheUrlOverride causes NPE.
+   * Reproduces the bug: HTTP request with HTTPS cacheUrlOverride.
    *
-   * The bug occurs when:
-   * 1. An HTTP request is made (no TLS handshake)
-   * 2. The request has a cacheUrlOverride with HTTPS scheme
-   * 3. The cache tries to write the entry with HTTPS URL but null handshake
+   * Before fix: This caused NullPointerException at Cache$Entry.writeTo()
+   * because the cache tried to write HTTPS URL but handshake was null.
    *
-   * This causes a NullPointerException at:
-   *   Cache$Entry.writeTo(Cache.kt:633)
-   *   sink.writeUtf8(handshake!!.cipherSuite.javaName)
+   * After fix: Cross-scheme cacheUrlOverride is rejected at API level.
+   * IllegalArgumentException is thrown at build() time, preventing the
+   * invalid request from being created.
    */
   @Test
-  fun httpRequestWithHttpsCacheUrlOverrideShouldNotCrash() {
-    server.enqueue(
-      MockResponse.Builder()
-        .addHeader("Cache-Control", "max-age=60")
-        .body("response body")
-        .build()
-    )
-
+  fun httpRequestWithHttpsCacheUrlOverrideIsRejected() {
     // HTTP request URL
     val httpUrl = server.url("/test")
     assertThat(httpUrl.isHttps).isEqualTo(false)
 
-    // HTTPS cache URL override
+    // HTTPS cache URL override - cross-scheme is invalid
     val httpsCacheUrl = "https://example.com/test".toHttpUrl()
     assertThat(httpsCacheUrl.isHttps).isEqualTo(true)
 
-    val request = Request.Builder()
-      .url(httpUrl)
-      .cacheUrlOverride(httpsCacheUrl)
-      .build()
-
-    // This should NOT crash with NullPointerException
-    // Before the fix, this would throw NPE when caching
-    val response = client.newCall(request).execute()
-    response.body.string() // Consume body to trigger caching
+    // Cross-scheme cacheUrlOverride should be rejected at build() time
+    assertFailsWith<IllegalArgumentException> {
+      Request.Builder()
+        .url(httpUrl)
+        .cacheUrlOverride(httpsCacheUrl)
+        .build()
+    }
   }
 
   /**
@@ -272,45 +262,29 @@ class CacheHttpsWithNullHandshakeTest {
 
   /**
    * Edge case: HTTPS request with HTTP cacheUrlOverride.
-   * The actual request is HTTPS (has handshake), but cache URL is HTTP.
-   * Handshake info should be ignored when writing to cache since URL is HTTP.
+   *
+   * Cross-scheme cacheUrlOverride is rejected at API level.
+   * This prevents security metadata mismatches where an HTTPS response
+   * would lose its handshake info when cached as HTTP.
    */
   @Test
-  fun httpsRequestWithHttpCacheUrlOverrideShouldWork() {
+  fun httpsRequestWithHttpCacheUrlOverrideIsRejected() {
     server.useHttps(handshakeCertificates.sslSocketFactory())
-    server.enqueue(
-      MockResponse.Builder()
-        .addHeader("Cache-Control", "max-age=60")
-        .body("secure response")
-        .build()
-    )
-
-    val httpsClient = client.newBuilder()
-      .sslSocketFactory(
-        handshakeCertificates.sslSocketFactory(),
-        handshakeCertificates.trustManager
-      )
-      .hostnameVerifier(HostnameVerifier { _, _ -> true })
-      .build()
 
     val httpsUrl = server.url("/test")
     assertThat(httpsUrl.isHttps).isEqualTo(true)
 
-    // Cache URL is HTTP even though actual request is HTTPS
+    // Cache URL is HTTP even though actual request is HTTPS - cross-scheme is invalid
     val httpCacheUrl = "http://example.com/cached".toHttpUrl()
     assertThat(httpCacheUrl.isHttps).isEqualTo(false)
 
-    val request = Request.Builder()
-      .url(httpsUrl)
-      .cacheUrlOverride(httpCacheUrl)
-      .build()
-
-    val response = httpsClient.newCall(request).execute()
-    assertThat(response.body.string()).isEqualTo("secure response")
-    assertThat(response.handshake).isNotNull()
-
-    // Should be cached successfully (handshake ignored for HTTP cache URL)
-    assertThat(cache.requestCount()).isEqualTo(1)
+    // Cross-scheme cacheUrlOverride should be rejected at build() time
+    assertFailsWith<IllegalArgumentException> {
+      Request.Builder()
+        .url(httpsUrl)
+        .cacheUrlOverride(httpCacheUrl)
+        .build()
+    }
   }
 
   /**

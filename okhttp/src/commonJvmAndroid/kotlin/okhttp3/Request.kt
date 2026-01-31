@@ -51,6 +51,14 @@ class Request internal constructor(
 
   internal val tags = builder.tags
 
+  init {
+    if (cacheUrlOverride != null) {
+      require(cacheUrlOverride.isHttps == url.isHttps) {
+        "cacheUrlOverride scheme must match request URL scheme"
+      }
+    }
+  }
+
   private var lazyCacheControl: CacheControl? = null
 
   val isHttps: Boolean
