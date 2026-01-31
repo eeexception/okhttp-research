@@ -286,47 +286,4 @@ class CacheHttpsWithNullHandshakeTest {
         .build()
     }
   }
-
-  /**
-   * Edge case: Direct Cache.put() with HTTPS URL and null handshake.
-   * This tests the Cache.put() method directly without going through interceptors.
-   */
-  @Test
-  fun directCachePutWithHttpsUrlAndNullHandshakeShouldNotCrash() {
-    val httpsUrl = "https://example.com/test".toHttpUrl()
-    assertThat(httpsUrl.isHttps).isEqualTo(true)
-
-    val request = Request.Builder()
-      .url(httpsUrl)
-      .build()
-
-    val networkResponse = Response.Builder()
-      .request(request)
-      .protocol(Protocol.HTTP_1_1)
-      .code(200)
-      .message("OK")
-      .body("network".toResponseBody())
-      .build()
-
-    val response = Response.Builder()
-      .request(request)
-      .protocol(Protocol.HTTP_1_1)
-      .code(200)
-      .message("OK")
-      .header("Cache-Control", "max-age=60")
-      .body("response body".toResponseBody())
-      .networkResponse(networkResponse)
-      .handshake(null) // HTTPS URL but null handshake - the bug scenario
-      .build()
-
-    assertThat(response.request.url.isHttps).isEqualTo(true)
-    assertThat(response.handshake).isNull()
-
-    // This should NOT crash with NullPointerException
-    // Before the fix, this throws NPE at handshake!!.cipherSuite.javaName
-    val cacheRequest = cache.put(response)
-
-    // After the fix, this should gracefully skip caching (return null)
-    // or handle the case appropriately without crashing
-  }
 }

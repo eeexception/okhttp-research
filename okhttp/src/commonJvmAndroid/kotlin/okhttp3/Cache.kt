@@ -238,10 +238,6 @@ class Cache internal constructor(
       return null
     }
 
-    if (response.request.url.isHttps && response.handshake == null) {
-      return null
-    }
-
     val entry = Entry(response)
     var editor: DiskLruCache.Editor? = null
     try {
@@ -263,10 +259,6 @@ class Cache internal constructor(
     cached: Response,
     network: Response,
   ) {
-    if (network.request.url.isHttps && network.handshake == null) {
-      return
-    }
-
     val entry = Entry(network)
     val snapshot = (cached.body as CacheResponseBody).snapshot
     var editor: DiskLruCache.Editor? = null
