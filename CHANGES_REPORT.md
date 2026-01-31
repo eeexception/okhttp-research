@@ -1,15 +1,15 @@
-# CHANGES_REPORT.md — Bug Fix: NullPointerException when caching HTTPS URL with non-standard port
+# CHANGES_REPORT.md — Bug Fix: NullPointerException when caching HTTPS response with null handshake
 
 ---
 
 ## Task Understanding
 
 A `NullPointerException` occurs in `Cache$Entry.writeTo` (Cache.kt:633) when OkHttp attempts to
-cache an HTTPS response whose `Handshake` is `null`.  The trigger reported by the user is a URL
-with a non-standard port such as `https://example.com:80/`.  The scheme is `https`, so
-`url.isHttps` is `true`, but because the actual TCP connection landed on port 80 (HTTP's default)
-without completing a TLS negotiation, the `Response.handshake` field is `null`.  `Entry.writeTo`
-uses `handshake!!` (a Kotlin non-null assertion) guarded only by `url.isHttps`, so it crashes.
+cache an HTTPS response whose `Handshake` is `null`.  The trigger is any HTTPS response whose TLS negotiation did not complete — leaving
+`Response.handshake` as `null`.  A non-standard port such as `https://example.com:80/` is one way
+this can occur, but the port is irrelevant to the crash: `url.isHttps` checks only the scheme, and
+`Entry.writeTo` uses `handshake!!` (a Kotlin non-null assertion) guarded solely by that scheme
+check, so it crashes whenever the handshake is absent.
 
 ---
 
@@ -65,16 +65,16 @@ most consistent fix.
 ## Step 2: Bug Reproduction
 
 ### Test file created
-`okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsNonStandardPortTest.kt`
+`okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsNullHandshakeTest.kt`
 
 ### Test methods and what they cover
 
 | Method | Scenario |
 |--------|----------|
-| `httpsOnPort80WithNullHandshakeDoesNotCrash` | Primary regression: `https://…:80/` + null handshake → must not NPE |
-| `httpsOnDefaultPortWithNullHandshakeDoesNotCrash` | Same bug on the default HTTPS port (443) when handshake is absent |
-| `httpsOnPort8443WithNullHandshakeDoesNotCrash` | Another non-standard port (8443) |
-| `httpWithNullHandshakeIsCached` | Sanity / negative test: plain HTTP with null handshake is normal and must still be cached |
+| `httpsNullHandshakeDoesNotCrash` | Primary regression: any HTTPS response with a null handshake must not NPE |
+| `httpsDefaultPortNullHandshakeDoesNotCrash` | Confirms the bug is not port-specific — default port 443 is equally affected |
+| `httpsExplicitPortNullHandshakeDoesNotCrash` | Another HTTPS URL form; trigger is the null handshake, not the port |
+| `httpNullHandshakeIsCached` | Sanity / negative test: plain HTTP with null handshake is normal and must still be cached |
 
 ### Test design notes
 * Tests call `Cache.put()` directly with a synthetically-constructed `Response` — no network or
@@ -94,10 +94,9 @@ most consistent fix.
 `exchange.connection.handshake()` (line 106).  `RealConnection.handshake()` returns the
 connection's `Handshake?` field, which is `null` for non-TLS connections.
 
-When an HTTPS URL specifies a non-standard port (e.g. port 80), the TCP connection is made to
-that port.  If TLS negotiation does not complete (proxy tunnel failure, misconfiguration, or the
-connection is reused from a plain-HTTP pool), the handshake remains `null` even though the URL's
-scheme is `https`.
+The handshake remains `null` whenever TLS negotiation does not complete — for example due to a
+proxy tunnel failure, misconfiguration, or connection reuse from a plain-HTTP pool.  The URL's
+scheme can still be `https` in all of these cases; the port plays no role in the crash.
 
 ### Where the crash occurs
 
@@ -128,9 +127,9 @@ if (request.isHttps && cacheResponse.handshake == null) {
 The write side had no equivalent guard — an asymmetry that this fix closes.
 
 ### Impact
-Any HTTPS URL with a non-standard port (or any scenario where TLS did not complete but the URL
-scheme remained `https`) would crash OkHttp at the point of caching the response.  The crash is
-a hard `NullPointerException` that propagates out of the interceptor chain.
+Any HTTPS response where TLS did not complete — regardless of port — would crash OkHttp at the
+point of caching the response.  The crash is a hard `NullPointerException` that propagates out of
+the interceptor chain.
 
 ---
 
@@ -158,10 +157,10 @@ Inside `Cache.put()`, after the existing early-return checks and before `Entry` 
       return null
     }
 
-    // Don't cache an HTTPS response that has no TLS handshake. This can happen when an HTTPS URL
-    // uses a non-standard port and the connection didn't complete a TLS handshake. Entry.writeTo
-    // requires the handshake for HTTPS URLs, and the read side (CacheStrategy) already discards
-    // cached HTTPS entries without a handshake, so skipping the write is consistent.
+    // Don't cache an HTTPS response that has no TLS handshake. This can happen whenever TLS
+    // negotiation did not complete but the URL scheme is still https. Entry.writeTo requires the
+    // handshake for HTTPS URLs, and the read side (CacheStrategy) already discards cached HTTPS
+    // entries without a handshake, so skipping the write is consistent.
     if (response.request.url.isHttps && response.handshake == null) {
       return null
     }
@@ -189,7 +188,7 @@ Inside `Cache.put()`, after the existing early-return checks and before `Entry` 
 
 ### Regression tests
 ```
-./gradlew :okhttp:jvmTest --tests "okhttp3.CacheHttpsNonStandardPortTest" --rerun
+./gradlew :okhttp:jvmTest --tests "okhttp3.CacheHttpsNullHandshakeTest" --rerun
 BUILD SUCCESSFUL — all 4 tests pass
 ```
 
@@ -206,7 +205,7 @@ BUILD SUCCESSFUL — all tests pass, no regressions
 | File | Change |
 |------|--------|
 | `okhttp/src/commonJvmAndroid/kotlin/okhttp3/Cache.kt` | Added HTTPS-without-handshake guard in `put()` |
-| `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsNonStandardPortTest.kt` | New test class — 4 regression tests |
+| `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsNullHandshakeTest.kt` | New test class — 4 regression tests |
 | `CHANGES_REPORT.md` | This file |
 
 ---
@@ -215,6 +214,6 @@ BUILD SUCCESSFUL — all tests pass, no regressions
 
 | Command | Purpose |
 |---------|---------|
-| `./gradlew :okhttp:jvmTest --tests "okhttp3.CacheHttpsNonStandardPortTest" --rerun` | Run regression tests |
+| `./gradlew :okhttp:jvmTest --tests "okhttp3.CacheHttpsNullHandshakeTest" --rerun` | Run regression tests |
 | `./gradlew :okhttp:jvmTest --rerun` | Full test suite — verify no regressions |
 | `git diff okhttp/src/commonJvmAndroid/kotlin/okhttp3/Cache.kt` | Confirm the fix diff |
