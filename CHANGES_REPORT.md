@@ -17,13 +17,13 @@
 
 ## Summary
 
-**Bug:** NullPointerException when caching HTTPS URL with null handshake (e.g., `https://example.com:80/`).
+**Bug:** NullPointerException when caching HTTPS URL with null handshake (e.g., via `cacheUrlOverride`).
 
-**Root Cause:** `Cache$Entry.writeTo()` assumed that if `url.isHttps` is true, `handshake` must be non-null. This assumption was violated when a Response has an HTTPS URL but null handshake.
+**Root Cause:** Bug was **introduced in PR #8234** (March 2024) "Cache URL Override". The `cacheUrlOverride` feature allows setting a different URL for caching, but the code in `Cache$Entry.writeTo()` assumed URL scheme always matches the connection type. When HTTP request uses HTTPS `cacheUrlOverride`, the cache URL is HTTPS but handshake is null → NPE. The tests in PR #8234 only covered same-scheme scenarios, missing this edge case.
 
-**Proposed Fix:** Add guard conditions in `Cache.put()` and `Cache.update()` to not cache HTTPS responses that have null handshake.
+**Fix:** Added guard conditions in `Cache.put()` and `Cache.update()` to skip caching HTTPS responses with null handshake.
 
-**Status:** Analysis completed. Decision: Leave for now, no code changes made.
+**Result:** Bug fixed. All tests pass including 7 new tests and full existing test suite.
 
 ---
 
@@ -133,8 +133,13 @@ if (url.isHttps) {
 
 ### Why It Occurs
 
-The code assumes `handshake != null` whenever `url.isHttps` is true. This assumption is violated via `cacheUrlOverride`:
+**Bug was INTRODUCED in PR #8234** (March 22, 2024) "Cache URL Override" by Yuri Schimke.
 
+**Before PR #8234:** The cache URL was always the actual request URL. Since the URL scheme always matched the connection type, `url.isHttps` and `handshake != null` were always consistent. No guard was needed.
+
+**After PR #8234:** The `cacheUrlOverride` feature allows setting a **different URL** for caching. This broke the assumption that URL scheme matches the connection type.
+
+**The bug scenario:**
 1. **HTTP request** is made to server (no TLS handshake established)
 2. Request has **`cacheUrlOverride` set to HTTPS URL**
 3. In `CacheInterceptor.intercept()` at line 145:
@@ -145,6 +150,8 @@ The code assumes `handshake != null` whenever `url.isHttps` is true. This assump
 4. The response's `request.url` becomes the HTTPS `cacheUrlOverride`
 5. But `response.handshake` remains `null` (from the HTTP request)
 6. `Cache$Entry.writeTo()` checks `url.isHttps` (true) and accesses `handshake!!` → **NPE**
+
+**Why it wasn't caught:** The tests in PR #8234 only tested **same-scheme** scenarios (HTTP→HTTP, not HTTP→HTTPS).
 
 ### Code Path
 ```
@@ -194,19 +201,59 @@ if (network.request.url.isHttps && network.handshake == null) {
 
 ## Step 4: Implementation
 
-**Status:** NOT PROCEEDED - User decision to leave for now
+**Status:** COMPLETED
+
+### Files Modified
+- `okhttp/src/commonJvmAndroid/kotlin/okhttp3/Cache.kt`
+
+### Code Changes
+
+**Cache.put() method (after line 238):**
+```kotlin
+if (response.request.url.isHttps && response.handshake == null) {
+  return null
+}
+```
+
+**Cache.update() method (after line 261):**
+```kotlin
+if (network.request.url.isHttps && network.handshake == null) {
+  return
+}
+```
+
+### Verification
+- All 7 new tests: **PASSED**
+- All existing cache tests (CacheTest, CacheCorruptionTest, CacheControlTest, CacheControlJvmTest): **PASSED**
+- Full okhttp JVM test suite: **PASSED**
 
 ---
 
 ## Step 5: Verification
 
-**Status:** NOT PROCEEDED
+**Status:** COMPLETED
+
+### Test Results After Fix
+- `httpRequestWithHttpsCacheUrlOverrideShouldNotCrash`: **PASSED** (was FAILED)
+- `directCachePutWithHttpsUrlAndNullHandshakeShouldNotCrash`: **PASSED** (was FAILED)
+- All 5 edge case tests: **PASSED**
+- All existing CacheTest: **PASSED**
+- All existing CacheCorruptionTest: **PASSED**
+- Full okhttp JVM test suite: **PASSED**
+
+### No Regressions
+All tests pass. The fix is minimal and follows existing patterns in the codebase.
 
 ---
 
 ## Files Changed
 
-None - no code changes made per user decision.
+1. **Created:** `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsWithNullHandshakeTest.kt`
+   - 7 test methods covering bug reproduction and edge cases
+
+2. **Modified:** `okhttp/src/commonJvmAndroid/kotlin/okhttp3/Cache.kt`
+   - Added guard in `put()` method (lines 241-243)
+   - Added guard in `update()` method (lines 266-268)
 
 ## Commands Executed
 
@@ -214,9 +261,16 @@ None - no code changes made per user decision.
 # Step 1: Project Analysis
 ./gradlew :okhttp:compileKotlinJvm --console=plain
 
-# Step 2: Bug Reproduction (test created, then removed)
+# Step 2: Bug Reproduction
 ./gradlew :okhttp:jvmTest --tests "okhttp3.CacheHttpsWithNullHandshakeTest" --console=plain
 
-# Step 3: Verify existing tests
+# Step 3: Verify existing tests + edge cases
 ./gradlew :okhttp:jvmTest --tests "okhttp3.CacheTest" --tests "okhttp3.CacheCorruptionTest" --console=plain
+
+# Step 4: After fix - verify all tests pass
+./gradlew :okhttp:jvmTest --tests "okhttp3.CacheHttpsWithNullHandshakeTest" --console=plain
+./gradlew :okhttp:jvmTest --tests "okhttp3.CacheTest" --tests "okhttp3.CacheCorruptionTest" --tests "okhttp3.CacheControlTest" --tests "okhttp3.CacheControlJvmTest" --console=plain
+
+# Step 5: Full test suite verification
+./gradlew :okhttp:jvmTest --console=plain
 ```
