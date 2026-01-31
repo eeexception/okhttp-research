@@ -19,11 +19,13 @@ import assertk.assertThat
 import assertk.assertions.isEqualTo
 import assertk.assertions.isNotNull
 import assertk.assertions.isNull
+import javax.net.ssl.HostnameVerifier
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.junit5.StartStop
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.testing.PlatformRule
 import okio.Path.Companion.toPath
 import okio.fakefilesystem.FakeFileSystem
 import org.junit.jupiter.api.AfterEach
@@ -46,8 +48,16 @@ class CacheHttpsWithNullHandshakeTest {
   @RegisterExtension
   val clientTestRule = OkHttpClientTestRule()
 
+  @RegisterExtension
+  val platform = PlatformRule()
+
   @StartStop
   private val server = MockWebServer()
+
+  @StartStop
+  private val server2 = MockWebServer()
+
+  private val handshakeCertificates by lazy { platform.localhostHandshakeCertificates() }
 
   private lateinit var client: OkHttpClient
 
@@ -188,5 +198,161 @@ class CacheHttpsWithNullHandshakeTest {
     // HTTPS response with valid handshake should cache normally
     val cacheRequest = cache.put(response)
     assertThat(cacheRequest).isNotNull()
+  }
+
+  // ==================== Edge Case Tests ====================
+
+  /**
+   * Edge case: HTTP request with HTTP cacheUrlOverride should work normally.
+   * Both URL and cacheUrlOverride are HTTP, no handshake involved.
+   */
+  @Test
+  fun httpRequestWithHttpCacheUrlOverrideShouldWork() {
+    server.enqueue(
+      MockResponse.Builder()
+        .addHeader("Cache-Control", "max-age=60")
+        .body("response body")
+        .build()
+    )
+
+    val httpUrl = server.url("/test")
+    val httpCacheUrl = "http://example.com/cached".toHttpUrl()
+
+    val request = Request.Builder()
+      .url(httpUrl)
+      .cacheUrlOverride(httpCacheUrl)
+      .build()
+
+    val response = client.newCall(request).execute()
+    assertThat(response.body.string()).isEqualTo("response body")
+
+    // Should be cached successfully
+    assertThat(cache.requestCount()).isEqualTo(1)
+  }
+
+  /**
+   * Edge case: HTTPS request with HTTPS cacheUrlOverride should work normally.
+   * Both URL and cacheUrlOverride are HTTPS, handshake is present.
+   */
+  @Test
+  fun httpsRequestWithHttpsCacheUrlOverrideShouldWork() {
+    server.useHttps(handshakeCertificates.sslSocketFactory())
+    server.enqueue(
+      MockResponse.Builder()
+        .addHeader("Cache-Control", "max-age=60")
+        .body("secure response")
+        .build()
+    )
+
+    val httpsClient = client.newBuilder()
+      .sslSocketFactory(
+        handshakeCertificates.sslSocketFactory(),
+        handshakeCertificates.trustManager
+      )
+      .hostnameVerifier(HostnameVerifier { _, _ -> true })
+      .build()
+
+    val httpsUrl = server.url("/test")
+    assertThat(httpsUrl.isHttps).isEqualTo(true)
+
+    val httpsCacheUrl = "https://example.com/cached".toHttpUrl()
+
+    val request = Request.Builder()
+      .url(httpsUrl)
+      .cacheUrlOverride(httpsCacheUrl)
+      .build()
+
+    val response = httpsClient.newCall(request).execute()
+    assertThat(response.body.string()).isEqualTo("secure response")
+    assertThat(response.handshake).isNotNull()
+
+    // Should be cached successfully
+    assertThat(cache.requestCount()).isEqualTo(1)
+  }
+
+  /**
+   * Edge case: HTTPS request with HTTP cacheUrlOverride.
+   * The actual request is HTTPS (has handshake), but cache URL is HTTP.
+   * Handshake info should be ignored when writing to cache since URL is HTTP.
+   */
+  @Test
+  fun httpsRequestWithHttpCacheUrlOverrideShouldWork() {
+    server.useHttps(handshakeCertificates.sslSocketFactory())
+    server.enqueue(
+      MockResponse.Builder()
+        .addHeader("Cache-Control", "max-age=60")
+        .body("secure response")
+        .build()
+    )
+
+    val httpsClient = client.newBuilder()
+      .sslSocketFactory(
+        handshakeCertificates.sslSocketFactory(),
+        handshakeCertificates.trustManager
+      )
+      .hostnameVerifier(HostnameVerifier { _, _ -> true })
+      .build()
+
+    val httpsUrl = server.url("/test")
+    assertThat(httpsUrl.isHttps).isEqualTo(true)
+
+    // Cache URL is HTTP even though actual request is HTTPS
+    val httpCacheUrl = "http://example.com/cached".toHttpUrl()
+    assertThat(httpCacheUrl.isHttps).isEqualTo(false)
+
+    val request = Request.Builder()
+      .url(httpsUrl)
+      .cacheUrlOverride(httpCacheUrl)
+      .build()
+
+    val response = httpsClient.newCall(request).execute()
+    assertThat(response.body.string()).isEqualTo("secure response")
+    assertThat(response.handshake).isNotNull()
+
+    // Should be cached successfully (handshake ignored for HTTP cache URL)
+    assertThat(cache.requestCount()).isEqualTo(1)
+  }
+
+  /**
+   * Edge case: Direct Cache.put() with HTTPS URL and null handshake.
+   * This tests the Cache.put() method directly without going through interceptors.
+   */
+  @Test
+  fun directCachePutWithHttpsUrlAndNullHandshakeShouldNotCrash() {
+    val httpsUrl = "https://example.com/test".toHttpUrl()
+    assertThat(httpsUrl.isHttps).isEqualTo(true)
+
+    val request = Request.Builder()
+      .url(httpsUrl)
+      .build()
+
+    val networkResponse = Response.Builder()
+      .request(request)
+      .protocol(Protocol.HTTP_1_1)
+      .code(200)
+      .message("OK")
+      .body("network".toResponseBody())
+      .build()
+
+    val response = Response.Builder()
+      .request(request)
+      .protocol(Protocol.HTTP_1_1)
+      .code(200)
+      .message("OK")
+      .header("Cache-Control", "max-age=60")
+      .body("response body".toResponseBody())
+      .networkResponse(networkResponse)
+      .handshake(null) // HTTPS URL but null handshake - the bug scenario
+      .build()
+
+    assertThat(response.request.url.isHttps).isEqualTo(true)
+    assertThat(response.handshake).isNull()
+
+    // This should NOT crash with NullPointerException
+    // Before the fix, this throws NPE at handshake!!.cipherSuite.javaName
+    val cacheRequest = cache.put(response)
+
+    // After the fix, this should gracefully skip caching (return null)
+    // or handle the case appropriately without crashing
   }
 }

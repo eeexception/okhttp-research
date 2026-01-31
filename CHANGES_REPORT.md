@@ -72,9 +72,17 @@
 - `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsWithNullHandshakeTest.kt`
 
 ### Test Method(s) Added
-1. `httpRequestWithHttpsCacheUrlOverrideShouldNotCrash()` - Main bug reproduction test via realistic `cacheUrlOverride` scenario
-2. `cachingHttpResponseShouldWorkNormally()` - Regression test for HTTP caching
-3. `cachingHttpsResponseWithValidHandshakeShouldWork()` - Regression test for HTTPS with valid handshake
+
+**Bug Reproduction Tests (expect to FAIL before fix):**
+1. `httpRequestWithHttpsCacheUrlOverrideShouldNotCrash()` - Main bug: HTTP request + HTTPS cacheUrlOverride
+2. `directCachePutWithHttpsUrlAndNullHandshakeShouldNotCrash()` - Direct Cache.put() with HTTPS URL + null handshake
+
+**Edge Case Tests (expect to PASS):**
+3. `cachingHttpResponseShouldWorkNormally()` - HTTP caching (no handshake)
+4. `cachingHttpsResponseWithValidHandshakeShouldWork()` - HTTPS caching with valid handshake
+5. `httpRequestWithHttpCacheUrlOverrideShouldWork()` - HTTP request + HTTP cacheUrlOverride
+6. `httpsRequestWithHttpsCacheUrlOverrideShouldWork()` - HTTPS request + HTTPS cacheUrlOverride
+7. `httpsRequestWithHttpCacheUrlOverrideShouldWork()` - HTTPS request + HTTP cacheUrlOverride
 
 ### Bug Reproduction Scenario
 The bug is triggered when:
@@ -82,22 +90,27 @@ The bug is triggered when:
 2. The request has a `cacheUrlOverride` with HTTPS scheme
 3. The cache tries to write the entry with HTTPS URL but null handshake
 
-### Test Execution Results (Expected Failure)
+### Test Execution Results (Expected Failures)
 ```
 CacheHttpsWithNullHandshakeTest[jvm] > httpRequestWithHttpsCacheUrlOverrideShouldNotCrash()[jvm] FAILED
-    java.lang.NullPointerException
-        at okhttp3.Cache$Entry.writeTo(Cache.kt:633)
-        at okhttp3.Cache.put$okhttp(Cache.kt:245)
-        at okhttp3.internal.cache.CacheInterceptor.intercept(CacheInterceptor.kt:145)
-        at okhttp3.internal.http.RealInterceptorChain.proceed(RealInterceptorChain.kt:332)
-        ...
+    java.lang.NullPointerException at okhttp3.Cache$Entry.writeTo(Cache.kt:633)
 
-3 tests completed, 1 failed
+CacheHttpsWithNullHandshakeTest[jvm] > directCachePutWithHttpsUrlAndNullHandshakeShouldNotCrash()[jvm] FAILED
+    java.lang.NullPointerException at okhttp3.Cache$Entry.writeTo(Cache.kt:633)
+
+7 tests completed, 2 failed
 ```
-- `httpRequestWithHttpsCacheUrlOverrideShouldNotCrash`: FAILED (as expected - reproduces the bug)
-- `cachingHttpResponseShouldWorkNormally`: PASSED
-- `cachingHttpsResponseWithValidHandshakeShouldWork`: PASSED
-- All existing CacheTest and CacheCorruptionTest: PASSED
+
+| Test | Result | Notes |
+|------|--------|-------|
+| `httpRequestWithHttpsCacheUrlOverrideShouldNotCrash` | FAILED | Bug reproduction via CacheInterceptor |
+| `directCachePutWithHttpsUrlAndNullHandshakeShouldNotCrash` | FAILED | Bug reproduction via direct Cache.put() |
+| `cachingHttpResponseShouldWorkNormally` | PASSED | HTTP caching works |
+| `cachingHttpsResponseWithValidHandshakeShouldWork` | PASSED | HTTPS with handshake works |
+| `httpRequestWithHttpCacheUrlOverrideShouldWork` | PASSED | HTTP + HTTP override works |
+| `httpsRequestWithHttpsCacheUrlOverrideShouldWork` | PASSED | HTTPS + HTTPS override works |
+| `httpsRequestWithHttpCacheUrlOverrideShouldWork` | PASSED | HTTPS + HTTP override works |
+| All existing CacheTest and CacheCorruptionTest | PASSED | No regressions |
 
 ---
 
