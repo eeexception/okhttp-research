@@ -19,6 +19,7 @@ import assertk.assertThat
 import assertk.assertions.isEqualTo
 import assertk.assertions.isNotNull
 import assertk.assertions.isNull
+import java.net.HttpURLConnection.HTTP_OK
 import javax.net.ssl.HostnameVerifier
 import kotlin.test.assertFailsWith
 import mockwebserver3.MockResponse
@@ -285,5 +286,49 @@ class CacheHttpsWithNullHandshakeTest {
         .cacheUrlOverride(httpCacheUrl)
         .build()
     }
+  }
+
+  /**
+   * Edge case: Direct Cache.put() with HTTPS URL and null handshake.
+   * This tests the Cache.put() method directly without going through interceptors.
+   * Tests the defense-in-depth guard in Cache.kt.
+   */
+  @Test
+  fun directCachePutWithHttpsUrlAndNullHandshakeShouldNotCrash() {
+    val httpsUrl = "https://example.com/test".toHttpUrl()
+    assertThat(httpsUrl.isHttps).isEqualTo(true)
+
+    val request = Request.Builder()
+      .url(httpsUrl)
+      .build()
+
+    val networkResponse = Response.Builder()
+      .request(request)
+      .protocol(Protocol.HTTP_1_1)
+      .code(HTTP_OK)
+      .message("OK")
+      .body("network".toResponseBody())
+      .build()
+
+    val response = Response.Builder()
+      .request(request)
+      .protocol(Protocol.HTTP_1_1)
+      .code(HTTP_OK)
+      .message("OK")
+      .header("Cache-Control", "max-age=60")
+      .body("response body".toResponseBody())
+      .networkResponse(networkResponse)
+      .handshake(null) // HTTPS URL but null handshake - the bug scenario
+      .build()
+
+    assertThat(response.request.url.isHttps).isEqualTo(true)
+    assertThat(response.handshake).isNull()
+
+    // This should NOT crash with NullPointerException.
+    // The defense-in-depth guard in Cache.put() gracefully skips caching.
+    val cacheRequest = cache.put(response)
+
+    // Cache.put() returns null when it skips caching
+    assertThat(cacheRequest).isNull()
   }
 }

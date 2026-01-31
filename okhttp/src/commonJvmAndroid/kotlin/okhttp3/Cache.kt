@@ -238,6 +238,13 @@ class Cache internal constructor(
       return null
     }
 
+    // Defense-in-depth: Skip caching if HTTPS URL has null handshake.
+    // This should never happen with valid API usage (Request.kt validates cacheUrlOverride scheme),
+    // but protects against edge cases like directly constructed Response objects.
+    if (response.request.url.isHttps && response.handshake == null) {
+      return null
+    }
+
     val entry = Entry(response)
     var editor: DiskLruCache.Editor? = null
     try {
@@ -259,6 +266,11 @@ class Cache internal constructor(
     cached: Response,
     network: Response,
   ) {
+    // Defense-in-depth: Skip cache update if HTTPS URL has null handshake.
+    if (network.request.url.isHttps && network.handshake == null) {
+      return
+    }
+
     val entry = Entry(network)
     val snapshot = (cached.body as CacheResponseBody).snapshot
     var editor: DiskLruCache.Editor? = null

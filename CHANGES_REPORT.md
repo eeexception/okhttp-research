@@ -8,15 +8,17 @@
 
 **Key Insight:** HTTPS handshake can NEVER be null by protocol definition - a TLS handshake either succeeds (non-null) or fails with exception. The only way to have HTTPS URL with null handshake is via misuse of `cacheUrlOverride` (HTTP request + HTTPS cacheUrlOverride). This is an invalid API state that should be prevented at the API level.
 
-**Fix:** API Validation in `Request.kt` - Added validation in Request constructor to reject cross-scheme `cacheUrlOverride`. Throws `IllegalArgumentException` at build time.
+**Fix (Defense-in-Depth):**
+1. **Primary:** API Validation in `Request.kt` - Reject cross-scheme `cacheUrlOverride` at build time with `IllegalArgumentException`.
+2. **Secondary:** Guard clauses in `Cache.kt` - Skip caching if HTTPS URL has null handshake (protects against edge cases like directly constructed Response objects).
 
-**Result:** Bug fixed. All 14 new tests pass. No regressions in existing tests.
+**Result:** Bug fixed. All 15 new tests pass. No regressions in existing tests.
 
 ---
 
 ## Fix Implementation
 
-### File Modified: `okhttp/src/commonJvmAndroid/kotlin/okhttp3/Request.kt`
+### 1. Primary Fix: `okhttp/src/commonJvmAndroid/kotlin/okhttp3/Request.kt`
 
 Added `init` block in Request constructor (lines 54-60):
 
@@ -35,6 +37,24 @@ init {
 - Cross-scheme `cacheUrlOverride` (HTTP→HTTPS, HTTPS→HTTP): **Rejected with IllegalArgumentException**
 - No `cacheUrlOverride`: **Allowed** (unchanged behavior)
 
+### 2. Secondary Fix: `okhttp/src/commonJvmAndroid/kotlin/okhttp3/Cache.kt`
+
+Added guard clauses in `put()` and `update()` methods:
+
+```kotlin
+// In put() method:
+if (response.request.url.isHttps && response.handshake == null) {
+  return null
+}
+
+// In update() method:
+if (network.request.url.isHttps && network.handshake == null) {
+  return
+}
+```
+
+**Purpose:** Defense-in-depth protection for edge cases where Response objects are constructed directly (bypassing Request validation).
+
 ---
 
 ## Test Files Created
@@ -52,7 +72,7 @@ init {
 | `crossSchemeRejectedWhenUrlSetFirst` | Order doesn't matter (URL first) |
 | `crossSchemeRejectedWhenCacheUrlOverrideSetFirst` | Order doesn't matter (override first) |
 
-### 2. `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsWithNullHandshakeTest.kt` (6 tests)
+### 2. `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsWithNullHandshakeTest.kt` (7 tests)
 
 | Test | Description |
 |------|-------------|
@@ -62,6 +82,7 @@ init {
 | `cachingHttpsResponseWithValidHandshakeShouldWork` | HTTPS caching unchanged |
 | `httpRequestWithHttpCacheUrlOverrideShouldWork` | Same-scheme HTTP override works |
 | `httpsRequestWithHttpsCacheUrlOverrideShouldWork` | Same-scheme HTTPS override works |
+| `directCachePutWithHttpsUrlAndNullHandshakeShouldNotCrash` | Tests Cache.kt guard clause (defense-in-depth) |
 
 ---
 
@@ -71,8 +92,8 @@ init {
 
 | State | Result |
 |-------|--------|
-| Without fix | 7 of 14 tests **FAILED** |
-| With fix | All 14 tests **PASSED** |
+| Without fix | 8 of 15 tests **FAILED** |
+| With fix | All 15 tests **PASSED** |
 
 ### No Regressions
 
@@ -86,8 +107,11 @@ init {
 1. **Modified:** `okhttp/src/commonJvmAndroid/kotlin/okhttp3/Request.kt`
    - Added init block with scheme validation (lines 54-60)
 
-2. **Created:** `okhttp/src/jvmTest/kotlin/okhttp3/RequestCacheUrlOverrideTest.kt`
+2. **Modified:** `okhttp/src/commonJvmAndroid/kotlin/okhttp3/Cache.kt`
+   - Added guard clauses in `put()` and `update()` methods (defense-in-depth)
+
+3. **Created:** `okhttp/src/jvmTest/kotlin/okhttp3/RequestCacheUrlOverrideTest.kt`
    - 8 tests for API validation
 
-3. **Created:** `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsWithNullHandshakeTest.kt`
-   - 6 tests for cache behavior with cacheUrlOverride
+4. **Created:** `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsWithNullHandshakeTest.kt`
+   - 7 tests for cache behavior with cacheUrlOverride
