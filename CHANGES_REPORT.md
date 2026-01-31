@@ -118,40 +118,64 @@ if (url.isHttps) {
 }
 ```
 
-The code assumes that if `url.isHttps` is true, then `handshake` must be non-null. This assumption is violated when:
-1. A Response has an HTTPS URL (scheme = "https")
-2. But the Response has a null handshake
-
 ### Why It Occurs
 
-- `HttpUrl.isHttps` is determined solely by the URL scheme (`scheme == "https"`), not the port
-- A URL like `https://example.com:80/` has `isHttps = true` because the scheme is "https"
-- However, the `Response.handshake` can be null even for HTTPS URLs (per documentation: "null if the response was received without TLS")
-- The bug is triggered when caching such a response
+The code assumes `handshake != null` whenever `url.isHttps` is true. This assumption is violated via `cacheUrlOverride`:
+
+1. **HTTP request** is made to server (no TLS handshake established)
+2. Request has **`cacheUrlOverride` set to HTTPS URL**
+3. In `CacheInterceptor.intercept()` at line 145:
+   ```kotlin
+   val cacheNetworkRequest = networkRequest.requestForCache()
+   cache.put(response.newBuilder().request(cacheNetworkRequest).build())
+   ```
+4. The response's `request.url` becomes the HTTPS `cacheUrlOverride`
+5. But `response.handshake` remains `null` (from the HTTP request)
+6. `Cache$Entry.writeTo()` checks `url.isHttps` (true) and accesses `handshake!!` → **NPE**
+
+### Code Path
+```
+CacheInterceptor.intercept()
+  → requestForCache() returns request with cacheUrlOverride URL
+  → cache.put(response with HTTPS URL but null handshake)
+    → Entry(response)
+    → entry.writeTo(editor)
+      → if (url.isHttps) { handshake!!... }  ← NPE
+```
 
 ### Impact Assessment
 
 - **Severity:** High - causes application crash (NullPointerException)
-- **Scope:** Affects any HTTPS response with null handshake being cached
+- **Scope:** Affects HTTP requests with HTTPS `cacheUrlOverride`
 - **User Impact:** Unhandled exception crashes the HTTP request
 
 ### Proposed Fix
 
-Add a guard in `Cache.put()` to not cache HTTPS responses without handshake:
+**Option A (Recommended): Guard in `put()` and `update()` methods**
+
+Add early-return guard after existing checks:
 ```kotlin
-// Don't cache HTTPS responses without handshake
+// In Cache.put() - after hasVaryAll() check (line 239):
 if (response.request.url.isHttps && response.handshake == null) {
   return null
 }
+
+// In Cache.update() - at start of method (line 262):
+if (network.request.url.isHttps && network.handshake == null) {
+  return
+}
 ```
 
-Also add the same guard in `Cache.update()` for consistency.
-
 **Rationale:**
-1. HTTPS without handshake is an edge case / unusual state
-2. Not caching is safe - the response will just be fetched from network next time
-3. Minimal code change - follows existing pattern of early-return guards
-4. No risk of cache corruption or read/write inconsistency
+1. Follows existing early-return guard pattern in `put()` method
+2. Safe: responses with inconsistent URL/handshake state won't be cached
+3. Minimal code change (2 guard conditions)
+4. No cache format changes needed
+5. No risk of read/write inconsistency
+
+**Why NOT fix in `Entry.writeTo()`:**
+- Changing `if (url.isHttps)` to `if (url.isHttps && handshake != null)` would cause read/write inconsistency
+- The cache reader expects handshake info for HTTPS URLs
 
 ---
 
