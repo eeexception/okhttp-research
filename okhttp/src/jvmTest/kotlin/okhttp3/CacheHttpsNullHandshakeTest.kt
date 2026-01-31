@@ -1,17 +1,31 @@
 package okhttp3
 
 import assertk.assertThat
+import assertk.assertions.isEqualTo
+import assertk.assertions.isGreaterThan
 import assertk.assertions.isNotNull
 import java.io.File
+import java.net.HttpURLConnection
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.junit5.StartStop
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.testing.PlatformRule
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.extension.RegisterExtension
 import org.junit.jupiter.api.io.TempDir
 
 class CacheHttpsNullHandshakeTest {
   @TempDir
   lateinit var tempDir: File
+
+  @RegisterExtension
+  val platform = PlatformRule()
+
+  @StartStop
+  private val server = MockWebServer()
 
   private lateinit var cache: Cache
 
@@ -63,6 +77,66 @@ class CacheHttpsNullHandshakeTest {
     val cacheRequest = cache.put(response)
     assertThat(cacheRequest).isNotNull()
     cacheRequest!!.abort()
+  }
+
+  /**
+   * When a 304 Not Modified arrives for an HTTPS URL without a TLS handshake, the cached entry
+   * must be evicted. The 304 cannot be trusted to revalidate the cached response if TLS was not
+   * used — so CacheInterceptor must remove the entry rather than updating it.
+   */
+  @Test
+  fun https304WithoutHandshakeEvictsCachedEntry() {
+    platform.assumeNotOpenJSSE()
+    val handshakeCerts = platform.localhostHandshakeCertificates()
+    server.useHttps(handshakeCerts.sslSocketFactory())
+
+    // Initial 200 with ETag — cached but immediately stale so the next request revalidates.
+    server.enqueue(
+      MockResponse
+        .Builder()
+        .addHeader("ETag: v1")
+        .addHeader("Cache-Control: max-age=0")
+        .body("cached content")
+        .build(),
+    )
+    // 304 Not Modified for the conditional revalidation request.
+    server.enqueue(
+      MockResponse
+        .Builder()
+        .code(HttpURLConnection.HTTP_NOT_MODIFIED)
+        .build(),
+    )
+
+    val client =
+      OkHttpClient
+        .Builder()
+        .cache(cache)
+        .sslSocketFactory(handshakeCerts.sslSocketFactory(), handshakeCerts.trustManager)
+        .hostnameVerifier { _, _ -> true }
+        // Strip the handshake from 304 responses to simulate a revalidation that arrived
+        // without completing TLS negotiation.
+        .addNetworkInterceptor(
+          Interceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+              response.newBuilder().handshake(null).build()
+            } else {
+              response
+            }
+          },
+        )
+        .build()
+
+    val url = server.url("/")
+
+    // First request — the 200 is cached with a valid TLS handshake.
+    client.newCall(Request.Builder().url(url).build()).execute().use { it.body.string() }
+    assertThat(cache.size()).isGreaterThan(0L)
+
+    // Second request — stale entry triggers revalidation. The 304 arrives without a handshake,
+    // so CacheInterceptor must evict the entry rather than trusting the revalidation.
+    client.newCall(Request.Builder().url(url).build()).execute().use { it.body.string() }
+    assertThat(cache.size()).isEqualTo(0L)
   }
 
   /**

@@ -121,7 +121,17 @@ class CacheInterceptor : Interceptor {
         // Update the cache after combining headers but before stripping the
         // Content-Encoding header (as performed by initContentStream()).
         cache!!.trackConditionalCacheHit()
-        cache.update(cacheResponse, response)
+        // Don't trust a 304 that arrived without TLS for an HTTPS URL — evict the cached
+        // entry instead of updating it.  The revalidation is not trustworthy without TLS.
+        if (networkRequest.url.isHttps && networkResponse.handshake == null) {
+          try {
+            cache.remove(networkRequest)
+          } catch (_: IOException) {
+            // The cache cannot be written.
+          }
+        } else {
+          cache.update(cacheResponse, response)
+        }
         return response.also {
           chain.eventListener.cacheHit(call, it)
         }

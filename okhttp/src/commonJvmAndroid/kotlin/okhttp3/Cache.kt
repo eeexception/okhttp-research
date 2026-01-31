@@ -238,6 +238,14 @@ class Cache internal constructor(
       return null
     }
 
+    // Don't cache an HTTPS response that has no TLS handshake. This can happen whenever TLS
+    // negotiation did not complete but the URL scheme is still https. Entry.writeTo requires the
+    // handshake for HTTPS URLs, and the read side (CacheStrategy) already discards cached HTTPS
+    // entries without a handshake, so skipping the write is consistent.
+    if (response.request.url.isHttps && response.handshake == null) {
+      return null
+    }
+
     val entry = Entry(response)
     var editor: DiskLruCache.Editor? = null
     try {
