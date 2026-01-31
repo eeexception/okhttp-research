@@ -19,6 +19,9 @@ import assertk.assertThat
 import assertk.assertions.isEqualTo
 import assertk.assertions.isNotNull
 import assertk.assertions.isNull
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.junit5.StartStop
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Path.Companion.toPath
@@ -26,6 +29,7 @@ import okio.fakefilesystem.FakeFileSystem
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.extension.RegisterExtension
 
 /**
  * Tests for caching HTTPS responses with null handshake.
@@ -39,10 +43,21 @@ class CacheHttpsWithNullHandshakeTest {
   private val fileSystem = FakeFileSystem()
   private lateinit var cache: Cache
 
+  @RegisterExtension
+  val clientTestRule = OkHttpClientTestRule()
+
+  @StartStop
+  private val server = MockWebServer()
+
+  private lateinit var client: OkHttpClient
+
   @BeforeEach
   fun setUp() {
     fileSystem.emulateUnix()
     cache = Cache(fileSystem, "/cache/".toPath(), Long.MAX_VALUE)
+    client = clientTestRule.newClientBuilder()
+      .cache(cache)
+      .build()
   }
 
   @AfterEach
@@ -51,60 +66,43 @@ class CacheHttpsWithNullHandshakeTest {
   }
 
   /**
-   * Reproduces the bug: caching a response with HTTPS URL but null handshake should not crash.
+   * Reproduces the bug: HTTP request with HTTPS cacheUrlOverride causes NPE.
    *
    * The bug occurs when:
-   * 1. A Response has an HTTPS URL (url.isHttps returns true)
-   * 2. The Response has a null handshake
-   * 3. The cache tries to write this entry
+   * 1. An HTTP request is made (no TLS handshake)
+   * 2. The request has a cacheUrlOverride with HTTPS scheme
+   * 3. The cache tries to write the entry with HTTPS URL but null handshake
    *
-   * Previously this caused a NullPointerException at:
+   * This causes a NullPointerException at:
    *   Cache$Entry.writeTo(Cache.kt:633)
    *   sink.writeUtf8(handshake!!.cipherSuite.javaName)
    */
   @Test
-  fun cachingHttpsResponseWithNullHandshakeShouldNotCrash() {
-    // Create an HTTPS URL (e.g., https://example.com:80/ - HTTPS scheme with HTTP port)
-    val httpsUrl = "https://example.com:80/test".toHttpUrl()
-    assertThat(httpsUrl.isHttps).isEqualTo(true) // Confirm URL is HTTPS
+  fun httpRequestWithHttpsCacheUrlOverrideShouldNotCrash() {
+    server.enqueue(
+      MockResponse.Builder()
+        .addHeader("Cache-Control", "max-age=60")
+        .body("response body")
+        .build()
+    )
+
+    // HTTP request URL
+    val httpUrl = server.url("/test")
+    assertThat(httpUrl.isHttps).isEqualTo(false)
+
+    // HTTPS cache URL override
+    val httpsCacheUrl = "https://example.com/test".toHttpUrl()
+    assertThat(httpsCacheUrl.isHttps).isEqualTo(true)
 
     val request = Request.Builder()
-      .url(httpsUrl)
+      .url(httpUrl)
+      .cacheUrlOverride(httpsCacheUrl)
       .build()
-
-    // Create a network response (required for varyHeaders())
-    val networkResponse = Response.Builder()
-      .request(request)
-      .protocol(Protocol.HTTP_1_1)
-      .code(200)
-      .message("OK")
-      .body("network".toResponseBody())
-      .build()
-
-    // Create a response with HTTPS URL but null handshake
-    // This simulates the scenario where handshake is null for an HTTPS URL
-    val response = Response.Builder()
-      .request(request)
-      .protocol(Protocol.HTTP_1_1)
-      .code(200)
-      .message("OK")
-      .header("Cache-Control", "max-age=60")
-      .body("response body".toResponseBody())
-      .networkResponse(networkResponse)
-      .handshake(null) // Explicitly null handshake for HTTPS URL
-      .build()
-
-    // Verify the response has HTTPS URL but null handshake
-    assertThat(response.request.url.isHttps).isEqualTo(true)
-    assertThat(response.handshake).isNull()
 
     // This should NOT crash with NullPointerException
-    // Before the fix, this would throw NPE at handshake!!.cipherSuite.javaName
-    val cacheRequest = cache.put(response)
-
-    // The cache should gracefully handle this case
-    // Either by caching without handshake info, or by refusing to cache
-    // The important thing is that it doesn't crash
+    // Before the fix, this would throw NPE when caching
+    val response = client.newCall(request).execute()
+    response.body.string() // Consume body to trigger caching
   }
 
   /**

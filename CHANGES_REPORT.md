@@ -66,27 +66,35 @@
 
 ## Step 2: Bug Reproduction
 
-**Status:** COMPLETED (test created to confirm bug, then removed)
+**Status:** COMPLETED
 
-### Test File(s) Created (then removed)
+### Test File(s) Created
 - `okhttp/src/jvmTest/kotlin/okhttp3/CacheHttpsWithNullHandshakeTest.kt`
 
 ### Test Method(s) Added
-1. `cachingHttpsResponseWithNullHandshakeShouldNotCrash()` - Main bug reproduction test
+1. `httpRequestWithHttpsCacheUrlOverrideShouldNotCrash()` - Main bug reproduction test via realistic `cacheUrlOverride` scenario
 2. `cachingHttpResponseShouldWorkNormally()` - Regression test for HTTP caching
 3. `cachingHttpsResponseWithValidHandshakeShouldWork()` - Regression test for HTTPS with valid handshake
 
+### Bug Reproduction Scenario
+The bug is triggered when:
+1. An HTTP request is made (no TLS handshake)
+2. The request has a `cacheUrlOverride` with HTTPS scheme
+3. The cache tries to write the entry with HTTPS URL but null handshake
+
 ### Test Execution Results (Expected Failure)
 ```
-CacheHttpsWithNullHandshakeTest[jvm] > cachingHttpsResponseWithNullHandshakeShouldNotCrash()[jvm] FAILED
+CacheHttpsWithNullHandshakeTest[jvm] > httpRequestWithHttpsCacheUrlOverrideShouldNotCrash()[jvm] FAILED
     java.lang.NullPointerException
         at okhttp3.Cache$Entry.writeTo(Cache.kt:633)
         at okhttp3.Cache.put$okhttp(Cache.kt:245)
-        at okhttp3.CacheHttpsWithNullHandshakeTest.cachingHttpsResponseWithNullHandshakeShouldNotCrash(CacheHttpsWithNullHandshakeTest.kt:103)
+        at okhttp3.internal.cache.CacheInterceptor.intercept(CacheInterceptor.kt:145)
+        at okhttp3.internal.http.RealInterceptorChain.proceed(RealInterceptorChain.kt:332)
+        ...
 
 3 tests completed, 1 failed
 ```
-- `cachingHttpsResponseWithNullHandshakeShouldNotCrash`: FAILED (as expected - reproduces the bug)
+- `httpRequestWithHttpsCacheUrlOverrideShouldNotCrash`: FAILED (as expected - reproduces the bug)
 - `cachingHttpResponseShouldWorkNormally`: PASSED
 - `cachingHttpsResponseWithValidHandshakeShouldWork`: PASSED
 - All existing CacheTest and CacheCorruptionTest: PASSED
